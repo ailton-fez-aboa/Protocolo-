@@ -1,0 +1,84 @@
+name: Compilar APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Um envio novo cancela a compilação anterior
+concurrency:
+  group: apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Usa o zip enviado por último, com qualquer nome
+      - name: Extrair o zip
+        run: |
+          ZIP=$(git -c core.quotePath=false log --diff-filter=AMR --name-only --pretty=format: -- ':(glob)*.zip' |
+            while IFS= read -r f; do if [ -f "$f" ]; then echo "$f"; break; fi; done)
+          [ -n "$ZIP" ] || { echo "::error::Nenhum zip na raiz do repositório"; exit 1; }
+          echo "Compilando: $ZIP"
+          unzip -q "$ZIP" -d extraido
+          SETTINGS=$(find extraido -name 'settings.gradle*' -not -path '*/.aistudio/*' | head -n 1)
+          [ -n "$SETTINGS" ] || { echo "::error::O zip não tem um projeto Android"; exit 1; }
+          mv "$(dirname "$SETTINGS")" projeto
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            projeto/**/*.gradle.kts
+            projeto/gradle/libs.versions.toml
+            projeto/gradle/wrapper/gradle-wrapper.properties
+
+      # O zip não traz a debug.keystore que o build.gradle.kts exige
+      - name: Preparar a chave de assinatura
+        working-directory: projeto
+        env:
+          KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > debug.keystore
+          else
+            keytool -genkeypair -keystore debug.keystore -storepass android \
+              -keypass android -alias androiddebugkey -keyalg RSA \
+              -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Compilar
+        working-directory: projeto
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BlockOS-apk
+          path: projeto/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Publicar em Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: build-${{ github.run_number }}
+        run: |
+          cp projeto/app/build/outputs/apk/debug/app-debug.apk BlockOS.apk
+          gh release create "$TAG" BlockOS.apk --title "BlockOS $TAG" \
+            --notes "APK gerado automaticamente." --target "$GITHUB_SHA" --latest ||
+            gh release upload "$TAG" BlockOS.apk --clobber
